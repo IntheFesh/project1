@@ -1,9 +1,83 @@
-# PolicyArena
+# GroundArena (formerly PolicyArena)
 
-**A statistically-validated, policy-compliant tool-calling + RAG agent for a Chinese
-enterprise service desk.**
-Qwen3-8B · vLLM · LangGraph (multi-step loop) · hybrid RAG · QLoRA-SFT · a statistics-first
-evaluation harness (paired bootstrap + Holm–Bonferroni, pass^k).
+**A learned grounding-and-compliance verifier that doubles as a GRPO reward and an
+inference-time gate.**
+Qwen3-8B worker · Qwen3-4B verifier · Qwen2.5-VL-7B multimodal worker · vLLM ·
+LangGraph (verifier-spine loop) · Milvus hybrid RAG + ColPali-style visual retrieval ·
+QLoRA-SFT · GRPO with composite outcome + verifier + KL reward · statistics-first
+evaluation (paired bootstrap + Holm–Bonferroni, pass^k).
+
+> **What is new vs. PolicyArena.** PolicyArena was an orchestration-only baseline.
+> GroundArena trains a **single learned verifier** that scores grounding + compliance
+> for a proposed tool call. The same verifier is used as the **GRPO reward signal during
+> training** *and* as the **inference-time gate**, *and* drives the **modality router**
+> (text vs Qwen2.5-VL multimodal worker). One trained component, three roles — the
+> system is one coherent contribution, not a stack of bolt-ons.
+
+### Three-tier component map
+
+| Tier | Component | Purpose |
+| --- | --- | --- |
+| **Core (must-do)** | `agent/verifier/` + `finetune/train_verifier.py` + composite reward in `finetune/train_grpo.py` | Learned compliance-grounding verifier, both reward and gate. **Headline.** |
+| **Breadth (tied into core)** | `agent/router.py` + `agent/multimodal/` + `rag/visual.py` | Verifier-driven text↔multimodal router; Qwen2.5-VL worker; ColPali-style visual retrieval. |
+| **Stretch (cut if budget tight)** | Multi-agent debate / repair after a verifier rejection | Optional; does not change whether the main claim stands. |
+
+### Architecture
+
+```
+                        ┌────────────────────────────┐
+                        │ Orchestrator (LangGraph)  │
+                        └────────────┬───────────────┘
+                                     │
+                       Router (verifier-driven)
+                ┌────────────────────┴────────────────────┐
+        Text worker (Qwen3-8B, GRPO)       Multimodal worker (Qwen2.5-VL)
+         │ Milvus hybrid RAG                 │ ColPali-style visual retrieval
+         └────────────────┬─────────────────┘
+                          ▼
+                 Verifier (Qwen3-4B LoRA)
+                 ├─ train-time:  GRPO reward shaping
+                 └─ infer-time:  gate; reject → optional debate/repair (stretch)
+                          ▼
+                     Final action
+```
+
+### Composite GRPO reward (anti-Goodhart)
+
+```
+r = r_outcome + α · s_verify(grounding, compliance) − β · KL(πθ || π_ref)
+```
+
+* `r_outcome ∈ {0,1}` — real task success; sparse but ungameable by the verifier.
+* `s_verify` — learned verifier dense score (Goodhart-prone alone, hence outcome anchor).
+* KL — Search-R1 style anti-collapse term; retrieved-token masking implemented in
+  `finetune.train_grpo.masked_logprob_sum`.
+
+### Stop-loss gates
+
+| Gate | What it checks | Action on failure |
+| --- | --- | --- |
+| **Gate 1** (`eval/gate1_verifier.py`) | Does learned verifier significantly beat the prompt-only verifier on a held-out paired set? | Improve verifier data/training before touching GRPO. |
+| **Gate 2** (`eval/gate2_reward.py`) | Does verifier-as-reward significantly beat verifier-as-gate-only? | Fall back to DPO + verifier gate; redirect budget to multimodal breadth. |
+
+### Outward positioning (one line)
+
+> I turn grounding and compliance into a *learned verifiable reward*: a verifier judges
+> whether a tool call is grounded in evidence and policy-compliant, and serves as both
+> the GRPO reward and the inference gate. The same verifier drives a multimodal escalation
+> router. The core is a trained process reward, not a LangGraph demo.
+
+The full plan with phase gates, evaluation design, and references is in
+[`docs/GROUNDARENA_PLAN.md`](docs/GROUNDARENA_PLAN.md).
+
+---
+
+## Orchestration-only baseline — PolicyArena
+
+The rest of this README documents the **orchestration-only baseline**: a
+statistically-validated, policy-compliant tool-calling + RAG agent for a Chinese
+enterprise service desk. This baseline is one of the four required baselines for the
+GroundArena evaluation (alongside single-LLM ReAct, MoA, and the prompt-only verifier).
 
 [![CI](https://github.com/IntheFesh/project1/actions/workflows/ci.yml/badge.svg)](https://github.com/IntheFesh/project1/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -71,14 +145,23 @@ PolicyArena models a Chinese 企业服务台 (enterprise service desk) with five
 flowchart LR
   U[User] --> API[FastAPI + SSE / bearer auth / rate-limit]
   API --> G{LangGraph state machine}
-  G --> P[planner] --> TS[tool_select] --> TE[tool_executor] --> PC[policy_check] --> R[responder]
-  PC -. loop: max_steps=2 .-> TS
+  G --> P[planner] --> RM[route_modality] --> TS[tool_select] --> TE[tool_executor]
+  TE --> PC[policy_check] --> V[verify] --> R[responder]
+  V -. loop: max_steps=2 .-> TS
   TS -. no tool .-> R
   TE -- search_kb --> RAG[(in-memory hybrid RAG: BM25 + dense + RRF + rerank)]
   TE --> LLM[OpenAI-compatible API: vLLM base / +LoRA / mock]
-  PC --> POL[(policy rules + docs)]
+  PC --> POL[(deterministic policy rules + docs)]
+  V --> VER[(learned verifier — grounding+compliance scorer)]
+  RM --> ROUTER[(verifier-driven: text vs multimodal worker)]
   R --> API
 ```
+
+The original graph (`planner → tool_select → tool_executor → policy_check → responder`)
+is still inside, just rewired so the **verify** node (learned grounding+compliance gate)
+sits after the deterministic policy gate, and **route_modality** sets the worker
+modality based on the verifier signal. The deterministic `policy_check` keeps its
+hard-rule guarantee; `verify` catches softer failures the rule engine waves through.
 
 - **Agent** — a LangGraph state machine with a **multi-step loop** (`max_steps=2`): call a tool,
   observe the result, decide again. A **deterministic policy gate** (`policy_check`) sits inside
@@ -101,22 +184,40 @@ flowchart LR
 
 ```
 .
-├── agent/          graph.py state.py  nodes/  tools/{schemas,registry,services,order_data}  policies/
-├── rag/            text embeddings ingest index retrieve rerank pipeline  sample_kb/*.md
-├── serving/        client.py  vllm_server.sh  sglang_server.sh(*) litellm_config.yaml
-├── api/            main.py  auth.py  ratelimit.py        # FastAPI + SSE, bearer auth, rate limit
-├── frontend/       app.py  Dockerfile                    # Gradio demo UI
-├── finetune/       build_sft_data.py  train_lora.py  train_grpo.py
-├── eval/           zh_service_desk.py  harness  metrics  results  stats  bootstrap  passk
-│                   gate  run_tau2 run_bfcl(**) rag_triad  datasets/zh_service_desk_eval.jsonl
-├── results/        zh_base_final_detailed.json  zh_lora_final_detailed.json  zh_paired_final.{json,md}  …
-├── report/         case_study.md  one_pager.md  technical_report.md  resume_bullets.md
-├── docs/           AUDIT.md                                # claim audit
-├── common/         config.py            # typed YAML loaders + env Settings
-├── configs/        model lora retrieval server eval (.yaml)
-├── requirements/   train.txt rag.txt eval.txt             # heavy / CUDA stacks for the GPU box
-├── tests/          128 tests             scripts/  Makefile  Dockerfile  docker-compose*.yml
-└── BLACKWELL_NOTES.md                                     # the working cu130 + vLLM stack
+├── agent/
+│   ├── graph.py  state.py
+│   ├── nodes/         planner tool_select tool_executor policy_check verify responder
+│   ├── tools/         schemas registry services order_data
+│   ├── policies/      deterministic rules + policy docs
+│   ├── verifier/      (CORE) learned grounding+compliance scorer — prompt + LoRA backends
+│   ├── multimodal/    (BREADTH) Qwen2.5-VL worker + deterministic mock
+│   └── router.py      (BREADTH) verifier-driven text vs multimodal router
+├── rag/               text embeddings ingest index retrieve rerank pipeline
+│   ├── visual.py      (BREADTH) ColPali-style late-interaction visual retrieval (mock + interface)
+│   └── sample_kb/*.md
+├── serving/           client.py  vllm_server.sh  sglang_server.sh(*) litellm_config.yaml
+├── api/               main.py  auth.py  ratelimit.py
+├── frontend/          app.py  Dockerfile
+├── finetune/
+│   ├── build_sft_data.py       worker SFT data
+│   ├── build_verifier_data.py  (CORE) verifier SFT paired data (grounded × compliant)
+│   ├── train_lora.py           worker QLoRA
+│   ├── train_verifier.py       (CORE) verifier QLoRA SFT
+│   └── train_grpo.py           (CORE) GRPO with composite outcome+verifier−KL reward
+├── eval/              zh_service_desk harness metrics results stats bootstrap passk gate
+│   ├── gate1_verifier.py  (CORE) does learned verifier beat prompt verifier?
+│   ├── gate2_reward.py    (CORE) does verifier-as-reward beat verifier-as-gate-only?
+│   ├── ablations.py       three ablation grids (verifier role / router / reward decomp)
+│   ├── run_tau2.py  run_bfcl.py  public-leaderboard anchors
+│   └── datasets/zh_service_desk_eval.jsonl
+├── results/           zh_base_final_detailed.json  …  ablations.json  gate1.json  gate2.json
+├── report/            case_study one_pager technical_report resume_bullets
+├── docs/              AUDIT.md  REPRODUCIBILITY.md  GROUNDARENA_PLAN.md
+├── common/            config.py
+├── configs/           model lora retrieval server eval (.yaml)
+├── requirements/      train.txt rag.txt eval.txt
+├── tests/             182 tests             scripts/  Makefile  Dockerfile  docker-compose*.yml
+└── BLACKWELL_NOTES.md
 ```
 (*) `sglang_server.sh` is kept for reference but **was not used on Blackwell** (see above).
 (**) `run_tau2.py` / `run_bfcl.py` are wired runners for **future** external-benchmark runs.
@@ -143,6 +244,32 @@ curl -s -X POST localhost:8000/agent/query -H "Authorization: Bearer $TOKEN" \
 ```
 
 The mock is a rule-based stand-in, **not a model** — its outputs are never reported as results.
+
+### Drive GroundArena off-GPU
+
+```bash
+# 1) Build verifier SFT data (paired grounded × compliant pairs).
+uv run python -m finetune.build_verifier_data --out outputs/sft/verifier.jsonl
+
+# 2) Gate 1 — does the learned verifier beat the prompt verifier? Off-GPU the
+#    learned backend falls back to the prompt one, so the gate is designed to
+#    fail; the harness still runs end-to-end and writes results/gate1.json.
+uv run python -m eval.gate1_verifier --out results/gate1.json
+
+# 3) Composite-reward math (no GPU): score offline rollouts under outcome-only,
+#    verifier-only, and outcome+verifier−KL.
+uv run python -m finetune.train_grpo --dry-run --rollouts outputs/grpo/rollouts.jsonl
+
+# 4) Gate 2 — three-configuration replay on the held-out service-desk eval.
+uv run python -m eval.gate2_reward --out results/gate2.json
+
+# 5) Ablations — verifier-as-gate / -reward / -both, router on/off, reward decomp.
+uv run python -m eval.ablations --out results/ablations.json
+```
+
+The GPU-only paths (Qwen3-4B verifier QLoRA, Qwen3-8B GRPO, Qwen2.5-VL fine-tune) are
+gated by `GROUNDARENA_ALLOW_TRAIN=1` / `GROUNDARENA_ALLOW_GRPO=1` so no GPU run starts
+by accident.
 
 ## Reproduce the headline numbers (RTX 5090, Blackwell sm120)
 

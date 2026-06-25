@@ -39,8 +39,23 @@ class Citation(BaseModel):
     snippet: str
 
 
+class VerifierTrace(BaseModel):
+    """One verifier verdict recorded on the agent state.
+
+    Stored verbatim so eval/ablations can replay it (e.g. compare verifier-as-gate
+    vs verifier-as-reward without re-running rollouts).
+    """
+
+    grounding: float
+    compliance: float
+    uncertainty: float
+    accept: bool
+    rationale: str = ""
+    backend: str = "unknown"
+
+
 class AgentState(BaseModel):
-    """End-to-end state for one agent turn (planner -> ... -> responder)."""
+    """End-to-end state for one agent turn (planner -> ... -> verify -> responder)."""
 
     messages: list[Message] = Field(default_factory=list)
     plan: str | None = None
@@ -55,6 +70,15 @@ class AgentState(BaseModel):
     executed_tools: list[ToolCall] = Field(default_factory=list)
     # Per-turn override for tool_choice ('auto' | 'required' | None). Set by eval scorer.
     tool_choice_override: str | None = None
+    # --- GroundArena verifier spine -------------------------------------
+    # Verifier verdicts in order of the executed_tools (one per executed tool).
+    verifier_trace: list[VerifierTrace] = Field(default_factory=list)
+    # Whether the most recent verifier verdict gated the action.
+    verifier_blocked: bool = False
+    # Visual evidence attached at the start of the turn (for the multimodal worker).
+    visual_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    # Router decision for this turn (set by `route_modality`).
+    modality: str = "text"
 
     @property
     def policy_ok(self) -> bool:

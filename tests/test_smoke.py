@@ -45,6 +45,18 @@ MODULES = [
     "eval.run_tau2",
     "eval.run_bfcl",
     "eval.rag_triad",
+    "eval.gate1_verifier",
+    "eval.gate2_reward",
+    "eval.ablations",
+    "agent.verifier",
+    "agent.verifier.scorer",
+    "agent.router",
+    "agent.multimodal",
+    "agent.multimodal.worker",
+    "agent.nodes.verify",
+    "rag.visual",
+    "finetune.build_verifier_data",
+    "finetune.train_verifier",
 ]
 
 
